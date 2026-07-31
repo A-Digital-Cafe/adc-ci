@@ -19,6 +19,11 @@
 #             se omite si el commit ya se escaneó en su PR (dedup por SHA vía cache).
 #   weekly -> escaneo completo + OSSF Scorecard, report-only, + email de resumen.
 #
+# El email del modo weekly NO se manda si no hay nada que mirar: se envía solo con
+# hallazgos de Semgrep, vulnerabilidades OSV, misconfiguraciones HIGH/CRITICAL de
+# Trivy, checks de Scorecard con score < 7, o algún job en failure/cancelled. El
+# resumen completo queda siempre en el step summary del run. Ver job `report-email`.
+#
 # Dedup: cada scan limpio guarda un marcador en cache `scanned-<sha>`. En push a
 # main, si el commit es un merge cuyo 2º padre (head del PR) ya está marcado, se
 # omite. Limitación: solo aplica a merge commits; squash/rebase generan SHAs
@@ -59,6 +64,9 @@ on:
 # Licencias permitidas (alternativa libre a FOSSA, vía OSV-Scanner). Report-only.
 env:
   ALLOWED_LICENSES: "MIT,Apache-2.0,BSD-2-Clause,BSD-3-Clause,ISC,0BSD,Unlicense,CC0-1.0,MPL-2.0,Python-2.0,BlueOak-1.0.0,MIT-0,CC-BY-4.0,MulanPSL-2.0,LGPL-3.0-or-later"
+  # Checks de Scorecard que nos interesan. Ver el job `scorecard`: la action corre
+  # SIEMPRE el set completo y el recorte se aplica al leer el JSON, no al ejecutar.
+  SCORECARD_CHECKS: "Binary-Artifacts,Branch-Protection,Dangerous-Workflow,License,Maintained,Security-Policy,Token-Permissions,Vulnerabilities"
 
 permissions:
   contents: read
@@ -127,6 +135,8 @@ jobs:
     needs: detect
     if: ${{ inputs.only == 'semgrep' || (inputs.only == 'all' && (inputs.mode == 'weekly' || inputs.mode == 'pr' || (inputs.mode == 'main' && needs.detect.outputs.skip_scan != 'true'))) }}
     runs-on: ubuntu-latest
+    outputs:
+      findings: ${{ steps.sum.outputs.count }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -175,6 +185,8 @@ jobs:
     needs: detect
     if: ${{ inputs.only == 'osv' || (inputs.only == 'all' && (inputs.mode == 'weekly' || inputs.mode == 'pr' || (inputs.mode == 'main' && needs.detect.outputs.skip_scan != 'true'))) }}
     runs-on: ubuntu-latest
+    outputs:
+      vulns: ${{ steps.sum.outputs.vulns }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -225,6 +237,8 @@ jobs:
     needs: detect
     if: ${{ needs.detect.outputs.has_docker == 'true' && (inputs.only == 'trivy' || (inputs.only == 'all' && (inputs.mode == 'weekly' || inputs.mode == 'pr' || (inputs.mode == 'main' && needs.detect.outputs.skip_scan != 'true')))) }}
     runs-on: ubuntu-latest
+    outputs:
+      misconfigs: ${{ steps.sum.outputs.mis }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -279,6 +293,8 @@ jobs:
     needs: detect
     if: ${{ inputs.only == 'scorecard' || (inputs.only == 'all' && inputs.mode == 'weekly') }}
     runs-on: ubuntu-latest
+    outputs:
+      low: ${{ steps.sum.outputs.low }}
     # En repos PRIVADOS, la query GraphQL ListCommits de Scorecard y su detección
     # de SAST necesitan scopes de lectura extra además de contents+id-token; sin
     # ellos falla con "Resource not accessible by integration". Estos scopes son el
@@ -305,28 +321,49 @@ jobs:
           results_file: scorecard.json
           results_format: json
           publish_results: false
+      # El recorte a SCORECARD_CHECKS se hace acá y no en la action porque la action
+      # no permite elegir qué checks corre: no expone input `checks`, y su campo
+      # `EnabledChecks` (env ENABLED_CHECKS) se parsea pero nunca se pasa a
+      # ScorecardOpts.ChecksToRun (v2.4.0 y main). En scorecard v5, ChecksToRun solo
+      # se setea por el flag `--checks` del CLI, inalcanzable desde la action. Así que
+      # corre el set completo y nosotros ignoramos lo que no está en la lista.
       - name: Resumen
+        id: sum
         run: |
+          if [ -s scorecard.json ]; then
+            jq --arg want "$SCORECARD_CHECKS" \
+              '($want | split(",")) as $sel | [ .checks[]? | select(.name as $n | $sel | index($n)) ]' \
+              scorecard.json > checks.json 2>/dev/null || echo '[]' > checks.json
+          else
+            echo '[]' > checks.json
+          fi
+          # score < 0 es "inconclusive" (ej. Branch-Protection sin PAT de admin en repo
+          # privado): no es un hallazgo, no cuenta como bajo.
+          LOW=$(jq '[.[] | select(.score != null and .score >= 0 and .score < 7)] | length' checks.json)
+          SEL=$(jq 'length' checks.json)
+          AVG=$(jq -r '[.[] | select(.score != null and .score >= 0) | .score]
+            | if length == 0 then "n/a" else (add / length * 10 | round / 10 | tostring) end' checks.json)
           {
             echo "## 🛡️ OSSF Scorecard"
             echo ""
-            if [ -s scorecard.json ]; then
-              echo "**Score global:** $(jq -r '.score // "n/a"' scorecard.json)/10"
+            if [ "$SEL" -eq 0 ]; then
+              echo "_Scorecard no produjo resultados para los checks seleccionados._"
+            else
+              echo "**Score (media de los $SEL checks seleccionados):** $AVG/10"
               echo ""
               echo "| Check | Score |"
               echo "| --- | --- |"
-              jq -r '.checks[]? | "| \(.name) | \(if (.score // -1) < 0 then "n/a" else (.score|tostring) end)/10 |"' scorecard.json 2>/dev/null
+              jq -r '.[] | "| \(.name) | \(if (.score // -1) < 0 then "n/a" else (.score|tostring) end)/10 |"' checks.json
               echo ""
               echo "### Recomendaciones (checks con score < 7)"
-              REC=$(jq -r '.checks[]?
-                | select((.score // 10) >= 0 and (.score // 10) < 7)
+              REC=$(jq -r '.[]
+                | select(.score != null and .score >= 0 and .score < 7)
                 | "- **\(.name)** (\(.score)/10): \((.reason // "—") | gsub("[\r\n]";" ")) — [cómo mejorar](\(.documentation.url // ""))"' \
-                scorecard.json 2>/dev/null)
-              if [ -n "$REC" ]; then echo "$REC"; else echo "_Sin recomendaciones: todos los checks con score ≥ 7._"; fi
-            else
-              echo "_Scorecard no produjo resultados._"
+                checks.json)
+              if [ -n "$REC" ]; then echo "$REC"; else echo "_Sin recomendaciones: todos los checks seleccionados con score ≥ 7._"; fi
             fi
           } | tee scorecard-summary.md >> "$GITHUB_STEP_SUMMARY"
+          echo "low=$LOW" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: summary-scorecard
@@ -370,7 +407,9 @@ jobs:
           path: summaries
           pattern: summary-*
           merge-multiple: true
-      - name: Estado de los jobs
+      # Estado + decisión de envío en un solo paso: el email se manda SOLO si hay algo
+      # que mirar, para que un repo sano no genere spam semanal.
+      - name: Estado y decisión de envío
         id: st
         env:
           R_DETECT: ${{ needs.detect.result }}
@@ -378,6 +417,10 @@ jobs:
           R_OSV: ${{ needs.osv.result }}
           R_TRIVY: ${{ needs.trivy.result }}
           R_SCORECARD: ${{ needs.scorecard.result }}
+          N_SEMGREP: ${{ needs.semgrep.outputs.findings }}
+          N_OSV: ${{ needs.osv.outputs.vulns }}
+          N_TRIVY: ${{ needs.trivy.outputs.misconfigs }}
+          N_SCORECARD: ${{ needs.scorecard.outputs.low }}
         run: |
           # 'skipped' es legítimo (only=<job> o trivy sin docker); solo
           # failure/cancelled marcan fallo de la suite.
@@ -385,7 +428,31 @@ jobs:
           for r in "$R_DETECT" "$R_SEMGREP" "$R_OSV" "$R_TRIVY" "$R_SCORECARD"; do
             case "$r" in failure | cancelled) failed=true ;; esac
           done
-          if $failed; then echo "badge=❌ FALLÓ" >> "$GITHUB_OUTPUT"; else echo "badge=✅ OK" >> "$GITHUB_OUTPUT"; fi
+          # Un job saltado o caído no deja conteo: vacío/no-numérico cuenta 0 (el caso
+          # "caído" ya lo cubre `failed`).
+          num() { case "$1" in '' | *[!0-9]*) echo 0 ;; *) echo "$1" ;; esac; }
+          TOTAL=$(( $(num "$N_SEMGREP") + $(num "$N_OSV") + $(num "$N_TRIVY") + $(num "$N_SCORECARD") ))
+          {
+            echo "semgrep=$(num "$N_SEMGREP")"
+            echo "osv=$(num "$N_OSV")"
+            echo "trivy=$(num "$N_TRIVY")"
+            echo "scorecard=$(num "$N_SCORECARD")"
+            echo "total=$TOTAL"
+          } >> "$GITHUB_OUTPUT"
+          if $failed; then
+            echo "badge=❌ FALLÓ" >> "$GITHUB_OUTPUT"
+          elif [ "$TOTAL" -gt 0 ]; then
+            echo "badge=⚠️ $TOTAL hallazgo(s)" >> "$GITHUB_OUTPUT"
+          else
+            echo "badge=✅ OK" >> "$GITHUB_OUTPUT"
+          fi
+          # Un job fallido también avisa: si la suite se rompe, el silencio se leería
+          # igual que "todo bien", que es justo el modo de fallo peligroso.
+          if $failed || [ "$TOTAL" -gt 0 ]; then
+            echo "send=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "send=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Construir cuerpo del email
         run: |
           {
@@ -393,17 +460,21 @@ jobs:
             echo ""
             echo "**Estado:** ${{ steps.st.outputs.badge }} · _$(date -u '+%Y-%m-%d %H:%M UTC')_ · run [#${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
             echo ""
-            echo "| Job | Resultado |"
-            echo "| --- | --- |"
-            echo "| detect | ${{ needs.detect.result }} |"
-            echo "| semgrep | ${{ needs.semgrep.result }} |"
-            echo "| osv | ${{ needs.osv.result }} |"
-            echo "| trivy | ${{ needs.trivy.result }} |"
-            echo "| scorecard | ${{ needs.scorecard.result }} |"
+            echo "| Job | Resultado | Hallazgos |"
+            echo "| --- | --- | --- |"
+            echo "| detect | ${{ needs.detect.result }} | — |"
+            echo "| semgrep | ${{ needs.semgrep.result }} | ${{ steps.st.outputs.semgrep }} |"
+            echo "| osv | ${{ needs.osv.result }} | ${{ steps.st.outputs.osv }} |"
+            echo "| trivy | ${{ needs.trivy.result }} | ${{ steps.st.outputs.trivy }} |"
+            echo "| scorecard | ${{ needs.scorecard.result }} | ${{ steps.st.outputs.scorecard }} checks < 7 |"
             echo ""
             for f in summaries/*.md; do [ -f "$f" ] && cat "$f" && echo ""; done
           } > report.md
           cat report.md >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ steps.st.outputs.send }}" != "true" ]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "> 📭 Sin hallazgos ni jobs fallidos: no se envía email." >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: ¿Hay SMTP configurado?
         id: smtp
         env:
@@ -411,7 +482,7 @@ jobs:
         run: |
           if [ -n "$SMTP_SERVER" ]; then echo "ok=true" >> "$GITHUB_OUTPUT"; else echo "ok=false" >> "$GITHUB_OUTPUT"; fi
       - name: Enviar email
-        if: ${{ steps.smtp.outputs.ok == 'true' }}
+        if: ${{ steps.smtp.outputs.ok == 'true' && steps.st.outputs.send == 'true' }}
         uses: dawidd6/action-send-mail@4226df7daafa6fc901a43789c49bf7ab309066e7 # v3
         with:
           server_address: ${{ secrets.SMTP_SERVER }}

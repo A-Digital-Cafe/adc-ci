@@ -14,15 +14,21 @@
 # El modo `pr` además no usa ningún secret (SMTP solo lo usa el modo `weekly`).
 #
 # Modos (input `mode`):
-#   pr     -> gate sobre PR aprobado: Semgrep + OSV (vulns/licencias) + Trivy (docker). Falla el check si hay hallazgos.
+#   pr     -> gate sobre PR aprobado: Semgrep + OSV (vulns/licencias) + Trivy config. Falla el check si hay hallazgos.
 #   main   -> push a main (incluye push directo): mismo gate Semgrep+OSV+Trivy, PERO
 #             se omite si el commit ya se escaneó en su PR (dedup por SHA vía cache).
-#   weekly -> escaneo completo + OSSF Scorecard, report-only, + email de resumen.
+#   weekly -> escaneo completo + escaneo de IMÁGENES + OSSF Scorecard, report-only, + email.
+#
+# Trivy corre en dos modos y no son intercambiables: `config` lee Dockerfiles y composes (rápido,
+# depende del cambio, por eso gatea el PR) y `image` baja cada imagen declarada y reporta CVEs del
+# sistema y de sus paquetes (minutos y gigas, no es culpa del PR que la encontró, por eso es weekly
+# y report-only). Sin el segundo, la suite daba verde con una base de datos nueve meses atrasada.
 #
 # El email del modo weekly NO se manda si no hay nada que mirar: se envía solo con
 # hallazgos de Semgrep, vulnerabilidades OSV, misconfiguraciones HIGH/CRITICAL de
-# Trivy, checks de Scorecard con score < 7, o algún job en failure/cancelled. El
-# resumen completo queda siempre en el step summary del run. Ver job `report-email`.
+# Trivy, CVEs HIGH/CRITICAL en las imágenes, checks de Scorecard con score < 7, o
+# algún job en failure/cancelled. El resumen completo queda siempre en el step
+# summary del run. Ver job `report-email`.
 #
 # Dedup: cada scan limpio guarda un marcador en cache `scanned-<sha>`. En push a
 # main, si el commit es un merge cuyo 2º padre (head del PR) ya está marcado, se
@@ -145,8 +151,13 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
+      # Versión fija: `pip install semgrep` a secas trae lo que haya salido esa mañana, así que la
+      # herramienta que decide si el código pasa o no podía cambiar sola entre dos corridas del mismo
+      # commit. Con la versión clavada, un hallazgo nuevo es del código, no del escáner.
       - name: Instalar Semgrep
-        run: python -m pip install --no-cache-dir semgrep
+        env:
+          SEMGREP_VERSION: "1.173.0"
+        run: python -m pip install --no-cache-dir "semgrep==${SEMGREP_VERSION}"
       - name: Semgrep scan
         run: |
           semgrep scan --config auto --metrics off \
@@ -192,11 +203,27 @@ jobs:
         with:
           ref: ${{ needs.detect.outputs.ref }}
           persist-credentials: false
+      # Versión fija + checksum. Antes esto bajaba `releases/latest` sin verificar nada: un binario
+      # que corre en CI con acceso al repo, elegido por lo que hubiera publicado el upstream esa
+      # mañana. Las actions de terceros de este workflow ya van pineadas por SHA; esto era el agujero
+      # que quedaba en la misma cadena.
+      #
+      # El checksum se saca del `osv-scanner_SHA256SUMS` de la release y se pega ACÁ: bajarlo en la
+      # misma corrida no verificaría nada, porque quien pudiera cambiar el binario cambiaría también
+      # el archivo de checksums que está al lado.
       - name: Instalar OSV-Scanner
+        env:
+          OSV_VERSION: "v2.5.0"
+          OSV_SHA256: "edcfc41d257db36148f065055655fe3fcfc434b0b423ea67468a84c207524e0c"
         run: |
-          curl --proto '=https' --tlsv1.2 -sSfL -o /usr/local/bin/osv-scanner \
-            https://github.com/google/osv-scanner/releases/latest/download/osv-scanner_linux_amd64
-          chmod +x /usr/local/bin/osv-scanner
+          curl --proto '=https' --tlsv1.2 -sSfL -o /tmp/osv-scanner \
+            "https://github.com/google/osv-scanner/releases/download/${OSV_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SHA256}  /tmp/osv-scanner" | sha256sum -c - || {
+            echo "::error::El binario de OSV-Scanner ${OSV_VERSION} no coincide con el checksum esperado."
+            echo "::error::Recibido: $(sha256sum /tmp/osv-scanner | cut -d' ' -f1)"
+            exit 1
+          }
+          sudo install -m 0755 /tmp/osv-scanner /usr/local/bin/osv-scanner
       - name: Escaneo de vulnerabilidades
         run: osv-scanner scan source -r --format json --output osv.json . || true
       - name: Escaneo de licencias (report-only)
@@ -239,6 +266,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       misconfigs: ${{ steps.sum.outputs.mis }}
+      imagevulns: ${{ steps.sum.outputs.imgvulns }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -260,14 +288,62 @@ jobs:
           severity: HIGH,CRITICAL
           exit-code: "0"
           skip-setup-trivy: true
+      # `scan-type: config` mira los Dockerfiles y los composes, NO las imágenes: no reporta una sola
+      # CVE del sistema operativo ni de los paquetes de lo que realmente corre. OSV tampoco (lee
+      # lockfiles del código). O sea que hasta acá la suite podía dar verde con una base de datos
+      # nueve meses atrasada — que es exactamente lo que pasó.
+      #
+      # Va sólo en `weekly` y report-only, a propósito: bajar y escanear las imágenes cuesta minutos
+      # y gigas, y una CVE de una imagen base no es culpa del PR que la encontró. El gate de PR sigue
+      # siendo el scan de config, que es rápido y sí depende del cambio.
+      - name: Imágenes declaradas en los composes
+        id: imgs
+        if: ${{ inputs.mode == 'weekly' || inputs.only == 'trivy' }}
+        run: |
+          # `${VAR:-default}` se resuelve al default; lo que quede con `$` sin resolver se descarta,
+          # porque no se puede saber a qué apunta sin el entorno del despliegue. Los servicios con
+          # `build:` no tienen `image:` y no aparecen acá: de esos ya se ocupa el scan de config.
+          grep -rhoE '^[[:space:]]*image:[[:space:]]*"?[^"#]+' \
+              --include='docker-compose*.y*ml' --include='compose*.y*ml' . 2>/dev/null \
+            | sed -E 's/^[[:space:]]*image:[[:space:]]*"?//; s/[[:space:]]*$//' \
+            | sed -E 's/\$\{[A-Za-z_][A-Za-z0-9_]*:-([^}]*)\}/\1/g' \
+            | grep -v '\$' | sort -u > images.txt || true
+          COUNT=$(wc -l < images.txt | tr -d ' ')
+          echo "count=$COUNT" >> "$GITHUB_OUTPUT"
+          echo "Imágenes a escanear: $COUNT"; cat images.txt
+      - name: Trivy image (vulnerabilidades del sistema y de paquetes)
+        if: ${{ steps.imgs.outputs.count != '0' && (inputs.mode == 'weekly' || inputs.only == 'trivy') }}
+        run: |
+          echo '{"images":[]}' > trivy-images.json
+          while IFS= read -r img; do
+            [ -n "$img" ] || continue
+            echo "── $img"
+            # `|| true`: una imagen que no se puede bajar (registro privado, tag borrado) no puede
+            # tumbar el escaneo de las demás. Queda con conteo 0 y se ve en el log del job.
+            trivy image --quiet --scanners vuln --severity HIGH,CRITICAL \
+              --format json --output one.json --timeout 10m "$img" || true
+            # `$r[0]` y no `.`: dentro del filtro, `.` es trivy-images.json (el acumulador), así que
+            # leer `.Results` ahí da vacío siempre y el reporte saldría con 0 vulnerabilidades
+            # pase lo que pase. El resultado del escaneo entra por `--slurpfile`.
+            jq --arg img "$img" --slurpfile r one.json \
+              '.images += [{
+                 name: $img,
+                 count: ([$r[0].Results[]?.Vulnerabilities[]?] | length),
+                 vulns: [$r[0].Results[]?.Vulnerabilities[]? | {id: .VulnerabilityID, pkg: .PkgName, sev: .Severity, fixed: .FixedVersion}]
+               }]' trivy-images.json > merged.json 2>/dev/null \
+              || jq --arg img "$img" '.images += [{name: $img, count: 0, vulns: []}]' trivy-images.json > merged.json
+            mv merged.json trivy-images.json
+            echo "   $(jq -r '.images[-1].count' trivy-images.json) HIGH/CRITICAL"
+          done < images.txt
       - name: Resumen
         id: sum
         run: |
           MIS=$(jq '[.Results[].Misconfigurations[]?] | length' trivy.json 2>/dev/null || echo 0)
+          IMGVULNS=$(jq '[.images[]?.count] | add // 0' trivy-images.json 2>/dev/null || echo 0)
           {
-            echo "## 🐳 Trivy (config Docker)"
+            echo "## 🐳 Trivy (config Docker + imágenes)"
             echo ""
-            echo "**Misconfiguraciones HIGH/CRITICAL:** $MIS"
+            echo "**Misconfiguraciones HIGH/CRITICAL:** $MIS · **Vulnerabilidades HIGH/CRITICAL en imágenes:** $IMGVULNS"
             echo ""
             if [ "$MIS" -gt 0 ]; then
               echo "| Severidad | ID | Archivo | Descripción |"
@@ -276,8 +352,24 @@ jobs:
             else
               echo "_Sin misconfiguraciones HIGH/CRITICAL._"
             fi
+            echo ""
+            if [ -s trivy-images.json ] && [ "$(jq '.images | length' trivy-images.json 2>/dev/null || echo 0)" != "0" ]; then
+              echo "### Imágenes"
+              echo ""
+              echo "| Imagen | HIGH/CRITICAL |"
+              echo "| --- | --- |"
+              jq -r '.images[] | "| `\(.name)` | \(.count) |"' trivy-images.json 2>/dev/null
+              if [ "$IMGVULNS" -gt 0 ]; then
+                echo ""
+                echo "| Imagen | CVE | Paquete | Sev | Corregido en |"
+                echo "| --- | --- | --- | --- | --- |"
+                jq -r '.images[] | .name as $i | (.vulns[]? | "| `\($i)` | \(.id) | \(.pkg) | \(.sev) | \(.fixed // "—") |")' \
+                  trivy-images.json 2>/dev/null | head -60
+              fi
+            fi
           } | tee trivy-summary.md >> "$GITHUB_STEP_SUMMARY"
           echo "mis=$MIS" >> "$GITHUB_OUTPUT"
+          echo "imgvulns=$IMGVULNS" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: summary-trivy
@@ -314,7 +406,7 @@ jobs:
           ref: ${{ needs.detect.outputs.ref }}
           persist-credentials: false
       - name: OSSF Scorecard
-        uses: ossf/scorecard-action@62b2cac7ed8198b15735ed49ab1e5cf35480ba46 # v2.4.0
+        uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0 (la imagen de v2.4.0 en gcr.io ya no se descarga)
         with:
           # JSON (no SARIF): trae score 0-10, `reason` (porqué) y `documentation.url`
           # (cómo mejorar) por check; el SARIF no incluye los puntajes.
@@ -420,6 +512,7 @@ jobs:
           N_SEMGREP: ${{ needs.semgrep.outputs.findings }}
           N_OSV: ${{ needs.osv.outputs.vulns }}
           N_TRIVY: ${{ needs.trivy.outputs.misconfigs }}
+          N_TRIVY_IMG: ${{ needs.trivy.outputs.imagevulns }}
           N_SCORECARD: ${{ needs.scorecard.outputs.low }}
         run: |
           # 'skipped' es legítimo (only=<job> o trivy sin docker); solo
@@ -431,11 +524,12 @@ jobs:
           # Un job saltado o caído no deja conteo: vacío/no-numérico cuenta 0 (el caso
           # "caído" ya lo cubre `failed`).
           num() { case "$1" in '' | *[!0-9]*) echo 0 ;; *) echo "$1" ;; esac; }
-          TOTAL=$(( $(num "$N_SEMGREP") + $(num "$N_OSV") + $(num "$N_TRIVY") + $(num "$N_SCORECARD") ))
+          TOTAL=$(( $(num "$N_SEMGREP") + $(num "$N_OSV") + $(num "$N_TRIVY") + $(num "$N_TRIVY_IMG") + $(num "$N_SCORECARD") ))
           {
             echo "semgrep=$(num "$N_SEMGREP")"
             echo "osv=$(num "$N_OSV")"
             echo "trivy=$(num "$N_TRIVY")"
+            echo "trivyimg=$(num "$N_TRIVY_IMG")"
             echo "scorecard=$(num "$N_SCORECARD")"
             echo "total=$TOTAL"
           } >> "$GITHUB_OUTPUT"
@@ -465,7 +559,8 @@ jobs:
             echo "| detect | ${{ needs.detect.result }} | — |"
             echo "| semgrep | ${{ needs.semgrep.result }} | ${{ steps.st.outputs.semgrep }} |"
             echo "| osv | ${{ needs.osv.result }} | ${{ steps.st.outputs.osv }} |"
-            echo "| trivy | ${{ needs.trivy.result }} | ${{ steps.st.outputs.trivy }} |"
+            echo "| trivy (config) | ${{ needs.trivy.result }} | ${{ steps.st.outputs.trivy }} |"
+            echo "| trivy (imágenes) | ${{ needs.trivy.result }} | ${{ steps.st.outputs.trivyimg }} |"
             echo "| scorecard | ${{ needs.scorecard.result }} | ${{ steps.st.outputs.scorecard }} checks < 7 |"
             echo ""
             for f in summaries/*.md; do [ -f "$f" ] && cat "$f" && echo ""; done

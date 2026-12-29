@@ -224,6 +224,10 @@ jobs:
             exit 1
           }
           sudo install -m 0755 /tmp/osv-scanner /usr/local/bin/osv-scanner
+      # `package-lock.json` se versiona sólo para Dependabot, que no lee `bun.lock`. Con los dos, OSV
+      # cuenta cada hallazgo dos veces: acá se descarta del checkout efímero.
+      - name: Dejar un solo lockfile por carpeta
+        run: find . -name bun.lock -not -path '*/node_modules/*' -execdir rm -f package-lock.json \;
       - name: Escaneo de vulnerabilidades
         run: osv-scanner scan source -r --format json --output osv.json . || true
       - name: Escaneo de licencias (report-only)
@@ -272,12 +276,21 @@ jobs:
         with:
           ref: ${{ needs.detect.outputs.ref }}
           persist-credentials: false
-      # El trivy-action v0.28.0 invocaba internamente setup-trivy@v0.2.1 (tag ya
-      # removido por aquasecurity) y fallaba. Instalamos Trivy con setup-trivy
-      # v0.3.1 fijado por SHA y subimos trivy-action a v0.36.0, que soporta
-      # skip-setup-trivy para reutilizar el binario ya instalado.
-      - name: Setup Trivy
-        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+      # Versión fija + checksum, como OSV-Scanner: `setup-trivy` instalaba `latest`, o sea lo que
+      # upstream hubiera publicado esa mañana. El SHA sale de `trivy_<v>_checksums.txt` de la release.
+      # `trivy-action` usa este binario (`skip-setup-trivy`).
+      - name: Instalar Trivy
+        env:
+          TRIVY_VERSION: "0.77.0"
+          TRIVY_SHA256: "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSfL -o /tmp/trivy.tar.gz \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  /tmp/trivy.tar.gz" | sha256sum -c - || {
+            echo "::error::El paquete de Trivy ${TRIVY_VERSION} no coincide con el checksum esperado."
+            exit 1
+          }
+          sudo tar -xzf /tmp/trivy.tar.gz -C /usr/local/bin trivy
       - name: Trivy config (Dockerfiles / docker-compose)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
